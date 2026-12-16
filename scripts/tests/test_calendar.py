@@ -1,6 +1,6 @@
 from datetime import date, datetime, timedelta
 import sys
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -33,21 +33,69 @@ def test_calendar_boundaries():
     assert first(date(2026, 1, 1)) == date(2025, 1, 2)
 
 
-def test_verify_before_pruning():
+@pytest.fixture
+def connection(monkeypatch):
+    conn = MagicMock()
+    conn.__enter__.return_value = conn
+    monkeypatch.setattr(calendar, "connection_factory", lambda: lambda: conn)
+    return conn
+
+
+@pytest.mark.parametrize("state", [True, False])
+@pytest.mark.parametrize("apply", [False, True])
+def test_today_skips_without_external_request(connection, monkeypatch, state, apply):
+    today = datetime.now(calendar.TZ).date()
+    connection.execute.return_value.fetchall.return_value = [(today, state)]
+    fetch = Mock()
+    monkeypatch.setattr(calendar, "fetch_days", fetch)
+    calendar.run(None, apply, False)
+    fetch.assert_not_called()
+    connection.transaction.assert_not_called()
+    assert connection.execute.call_args.args[1] == (today, today)
+
+
+@pytest.mark.parametrize("mode", ["apply", "preview", "rollback", "concurrent", "init"])
+def test_calendar_transaction(connection, monkeypatch, mode):
+    conn = connection
     today = datetime.now(calendar.TZ).date()
     first = calendar.year_start(today)
     days = {first + timedelta(days=i): False for i in range((today-first).days+1)}
-    conn = Mock()
+    days[first] = True
+    old = dict(days)
+    del old[today]
+    old[first] = False
+    monkeypatch.setattr(calendar, "fetch_days", lambda root: ([], today))
+    monkeypatch.setattr(calendar, "normalize", lambda items, day: days)
     cursor = conn.execute.return_value
-    cursor.fetchall.side_effect = [list(days.items()), []]
-    with pytest.raises(RuntimeError):
-        calendar.write(conn, days)
-    assert not any("DELETE" in call.args[0] for call in conn.execute.call_args_list)
-    cursor.fetchall.side_effect = [list(days.items()), list(days.items())]
-    cursor.rowcount = 1
-    assert calendar.write(conn, days) == (0, 1)
-    conn.cursor.assert_not_called()
-    conn.execute.assert_called_with("DELETE FROM public.trade_calendar WHERE calendar_date < %s", (first,))
+    if mode == "init":
+        cursor.fetchone.return_value = (None,)
+        cursor.fetchall.side_effect = [[], list(days.items()), list(days.items())]
+    else:
+        cursor.fetchall.side_effect = [
+            [], list(days.items()) if mode == "concurrent" else list(old.items()),
+            [] if mode == "rollback" else list(days.items()), list(days.items())]
+    if mode == "rollback":
+        with pytest.raises(RuntimeError, match="verification failed"):
+            calendar.run(None, True, False)
+        assert conn.transaction.return_value.__exit__.call_args.args[0] is RuntimeError
+    else:
+        calendar.run(None, mode != "preview", mode == "init")
+    writes = conn.cursor.return_value.__enter__.return_value.executemany.call_args_list
+    deletes = [c for c in conn.execute.call_args_list if "DELETE" in c.args[0]]
+    if mode in ("preview", "concurrent"):
+        assert not writes and not deletes
+        return
+    if mode == "init":
+        assert len(writes) == 1 and dict(writes[0].args[1]) == days
+        assert any("CREATE TABLE" in c.args[0] for c in conn.execute.call_args_list)
+    else:
+        assert len(writes) == 2
+        assert "INSERT" in writes[0].args[0] and writes[0].args[1] == [(today, False)]
+        assert "UPDATE" in writes[1].args[0] and writes[1].args[1] == [(True, first, True)]
+    if mode == "rollback":
+        assert not deletes
+    else:
+        assert len(deletes) == 1 and deletes[0].args[1] == (first,)
 
 
 def test_reject_invalid_calendar():

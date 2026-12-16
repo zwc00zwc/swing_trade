@@ -50,3 +50,42 @@ def test_only_apply_merges_directory(monkeypatch, apply):
     else:
         write.assert_not_called()
         fill.assert_not_called()
+
+
+def test_merge_inserts_renames_and_preserves_unchanged_and_missing():
+    """Exercise the actual merge SQL in memory, without live PostgreSQL or COPY."""
+    import sqlite3
+    from contextlib import closing
+    from src.repository.postgres.stock import merge_incoming, verify
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.create_function("now", 0, lambda: "updated")
+        cur = db.cursor()
+        cur.executescript("""
+            ATTACH DATABASE ':memory:' AS public;
+            CREATE TABLE public.stock (
+                id INTEGER PRIMARY KEY, exchange_code TEXT, stock_code TEXT, stock_name TEXT,
+                currency_code TEXT, list_date TEXT, source_code TEXT, gmt_modified TEXT,
+                UNIQUE(exchange_code, stock_code)
+            );
+            CREATE TEMP TABLE incoming(exchange TEXT, code TEXT, name TEXT, listed TEXT);
+            INSERT INTO public.stock VALUES
+                (1,'SZ','000001','旧名','CNY','2020-01-01','hithink','old'),
+                (2,'SH','600001','未变','CNY',NULL,'hithink','old'),
+                (3,'BJ','920001','漏返','CNY',NULL,'hithink','old');
+            INSERT INTO incoming VALUES
+                ('SZ','000001','新名',NULL),
+                ('SH','600001','未变',NULL),
+                ('BJ','920002','新增','2026-01-01');
+        """)
+        merge_incoming(cur)
+        assert cur.rowcount == 2 and verify(cur) == 3
+        assert cur.execute("""SELECT id, stock_code, stock_name, list_date, gmt_modified
+                              FROM public.stock ORDER BY id""").fetchall() == [
+            (1, "000001", "新名", "2020-01-01", "updated"),
+            (2, "600001", "未变", None, "old"),
+            (3, "920001", "漏返", None, "old"),
+            (4, "920002", "新增", "2026-01-01", None),
+        ]
+        merge_incoming(cur)
+        assert cur.rowcount == 0

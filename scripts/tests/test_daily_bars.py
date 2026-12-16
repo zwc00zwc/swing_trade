@@ -260,3 +260,21 @@ def test_concurrent_today_insert_skips_before_probe(monkeypatch):
     assert not bars.sync(conn, fetch, DAY, NOW, None, True)
     fetch.assert_not_called()
     conn.transaction.assert_not_called()
+
+
+def test_mismatched_stock_identity_rejected_before_probe():
+    old = history()
+    key = (1, DAYS[0])
+    old[key] = (*old[key][:5], "000002", *old[key][6:])
+    fetch = Mock()
+    with pytest.raises(bars.BarError, match="identity mismatch"):
+        bars.collect(fetch, GROUP, old, START, DAY, {})
+    fetch.assert_not_called()
+
+
+def test_closed_today_skips_even_with_incomplete_history():
+    fetch = Mock()
+    conn = database(1, calendar=[(DAY, False)])
+    assert not bars.sync(conn, fetch, START, NOW, None, True)
+    fetch.assert_not_called()
+    conn.transaction.assert_not_called()

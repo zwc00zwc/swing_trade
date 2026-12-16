@@ -11,7 +11,7 @@ from src.service.calendar_service import run
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=FINANCIAL_API_ROOT)
-    parser.add_argument("--apply", action="store_true", help="fill the last year and prune older dates")
+    parser.add_argument("--apply", action="store_true", help="insert missing dates, update changed states and prune older dates")
     parser.add_argument("--init", action="store_true", help="create calendar table if absent")
     args = parser.parse_args()
     if args.init and not args.apply:

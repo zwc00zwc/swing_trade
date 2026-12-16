@@ -44,7 +44,10 @@ def plan(rows, previous, observed):
 def collect(fetch, group, previous, start, end, calendar, refresh=False):
     # Compare the last three stored bars per stock, even across suspensions.
     history = {s.id: [] for s in group.values()}
-    for key in previous:
+    identity = {s.id: (s.code, s.exchange) for s in group.values()}
+    for key, stored in previous.items():
+        if tuple(stored[5:7]) != identity[key[0]]:
+            raise BarError(f"stock identity mismatch stock_id={key[0]} {key[1]}")
         history[key[0]].append(key)
     full, probe, overlap = {}, {}, {}
     for symbol, stock in group.items():
@@ -125,11 +128,13 @@ def sync(conn, fetch, start, now, codes, apply, refresh=False):
             return total
 
     calendar = read_window(conn, start, end)
+    if not refresh and calendar.get(end) is False:
+        print("market closed")
+        return total
     unknown = (end-start).days + 1 - len(calendar)
     if unknown:
         raise BarError("incomplete trade_calendar, sync calendar first")
-    market_open = any(calendar.values()) if refresh else calendar[end]
-    if not market_open:
+    if refresh and not any(calendar.values()):
         print("market closed")
         return total
     if not refresh:

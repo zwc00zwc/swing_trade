@@ -24,36 +24,40 @@ def write(conn, stocks):
         with cur.copy("COPY incoming FROM STDIN") as copy:
             for key, values in stocks.items():
                 copy.write_row((*key, *values))
-        cur.execute("""
-            INSERT INTO public.stock AS s
-                (exchange_code,stock_code,stock_name,currency_code,list_date,source_code)
-            SELECT exchange,code,name,'CNY',listed,'hithink' FROM incoming i
-            WHERE NOT EXISTS (
-                SELECT 1 FROM public.stock old
-                WHERE old.exchange_code=i.exchange AND old.stock_code=i.code
-                  AND old.stock_name=i.name AND old.currency_code='CNY'
-                  AND old.source_code='hithink'
-                  AND (i.listed IS NULL OR old.list_date=i.listed)
-            )
-            ON CONFLICT (exchange_code,stock_code) DO UPDATE SET
-                stock_name=excluded.stock_name, currency_code=excluded.currency_code,
-                list_date=coalesce(excluded.list_date,s.list_date),
-                source_code=excluded.source_code, gmt_modified=now()
-            WHERE (s.stock_name,s.currency_code,s.list_date,s.source_code)
-                IS DISTINCT FROM (excluded.stock_name,excluded.currency_code,
-                    coalesce(excluded.list_date,s.list_date),excluded.source_code)
-        """)
+        merge_incoming(cur)
         changed = cur.rowcount
         if verify(cur) != len(stocks):
             raise RuntimeError("Verification failed")
         return changed
 
 
+def merge_incoming(cur):
+    cur.execute("""
+        INSERT INTO public.stock AS s
+            (exchange_code,stock_code,stock_name,currency_code,list_date,source_code)
+        SELECT exchange,code,name,'CNY',listed,'hithink' FROM incoming i
+        WHERE NOT EXISTS (
+            SELECT 1 FROM public.stock old
+            WHERE old.exchange_code=i.exchange AND old.stock_code=i.code
+              AND old.stock_name=i.name AND old.currency_code='CNY'
+              AND old.source_code='hithink'
+              AND (i.listed IS NULL OR old.list_date=i.listed)
+        )
+        ON CONFLICT (exchange_code,stock_code) DO UPDATE SET
+            stock_name=excluded.stock_name, currency_code=excluded.currency_code,
+            list_date=coalesce(excluded.list_date,s.list_date),
+            source_code=excluded.source_code, gmt_modified=now()
+        WHERE (s.stock_name,s.currency_code,s.list_date,s.source_code)
+            IS DISTINCT FROM (excluded.stock_name,excluded.currency_code,
+                coalesce(excluded.list_date,s.list_date),excluded.source_code)
+    """)
+
+
 def verify(cur):
     cur.execute("""
         SELECT count(*) FROM incoming i JOIN public.stock s
         ON s.exchange_code=i.exchange AND s.stock_code=i.code
-        WHERE s.stock_name=i.name AND s.currency_code='CNY'
+        WHERE s.stock_name=i.name AND s.currency_code='CNY' AND s.source_code='hithink'
           AND (i.listed IS NULL OR s.list_date=i.listed)
     """)
     return cur.fetchone()[0]
