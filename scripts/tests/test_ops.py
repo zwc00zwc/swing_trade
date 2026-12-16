@@ -6,9 +6,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.api.main import app
-from src.cli import main
-from src.services import sync
-from src.storage import resolve_version
+from scripts.cli import main
+from src.service.publish_service import sync
+from src.repository.local.releases import resolve_version
 
 
 @pytest.fixture
@@ -39,6 +39,8 @@ def test_daily(inputs, monkeypatch, capsys):
         stocks = client.get("/api/v1/stocks?keyword=000001.SZ").json()
         stock = stocks["items"][0]
         assert stock["stock_code"] == "000001"
+        assert stock["listing_board"] == "主板"
+        assert client.get("/api/v1/stocks?listing_board=科创板").json()["total"] == 0
         path = f"/api/v1/stocks/{stock['stock_id']}/bars"
         series = client.get(path + "?start=2026-01-06&end=2026-01-06").json()
         assert float(series["items"][0]["change_pct"]) == 10
@@ -71,3 +73,18 @@ def test_empty_and_versioned(inputs):
         assert client.get(path + "&version_id=" + version).json()["items"] == []
         assert len(client.get(path).json()["items"]) == 6
         assert client.get("/api/v1/stocks/1").status_code == 404
+
+
+def test_listing_boards(inputs):
+    symbols, _ = inputs
+    with symbols.open("a", encoding="utf8") as f:
+        for code in ("688001.SH", "689009.SH", "300001.SZ", "301001.SZ",
+                     "302132.SZ", "920001.BJ", "603001.SH", "999999.SH"):
+            f.write(f"{code[:6]},测试,{code}\n")
+    sync(symbols)
+    with TestClient(app) as client:
+        for board, count in {"科创板": 2, "创业板": 3, "北交所": 1, "主板": 2}.items():
+            data = client.get("/api/v1/stocks", params={"listing_board": board}).json()
+            assert data["total"] == count
+            assert all(row["listing_board"] == board for row in data["items"])
+        assert client.get("/api/v1/stocks?keyword=999999").json()["items"][0]["listing_board"] is None

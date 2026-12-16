@@ -1,6 +1,6 @@
 # Python 工程与部署方案
 
-2026-12-16 · v0.1 · 评审稿
+2026-12-16 · v0.2 · 工程目录与调用关系评审稿
 
 [项目检索](../README.md) · [系统技术设计](股票分析系统技术设计.md) · [数据模块技术方案](数据模块技术方案.md)
 
@@ -22,62 +22,117 @@
 
 ## 3. 总体设计
 
-### 3.1 模块架构
+### 3.1 调用关系图
+
+`src/` 下保留五个目录。FastAPI 和命令行脚本共用 `service`，由 `repository` 访问数据。脚本可独立运行，无需启动 FastAPI。
+
+实线表示调用方向，虚线表示对领域对象或公共能力的引用。数据沿调用路径返回。
 
 ```mermaid
 flowchart TD
-    A[手工命令或系统定时任务] --> B[Python 命令行入口]
-    C[前端] --> D[FastAPI]
-    B --> E[应用服务]
-    D -->|查询| E
-    D -.提交任务.-> F[(PostgreSQL 任务表)]
-    F -.领取任务.-> G[独立执行进程]
-    G --> E
-    E --> H[数据同步与发布]
-    E --> I[股票和标签查询]
-    E --> J[策略运行器]
-    H --> K[(PostgreSQL 主库)]
-    I --> K
-    H --> L[版本化 Parquet]
-    L --> M[DuckDB]
-    M --> J
-    J --> N[策略函数]
-    J -->|保存结果| K
+    A["api · FastAPI 应用"] --> S["service · 业务逻辑"]
+    B["scripts · 命令行入口"] --> S
+    S --> R["repository · 仓储层"]
+    R --> P[("PostgreSQL")]
+    R --> D["DuckDB 与本地文件"]
+    R --> H["同花顺等外部数据源"]
+    S -.-> M["domain · 领域对象"]
+    R -.-> M
+    A -.-> C["common · 配置、日志与时间工具"]
+    S -.-> C
+    R -.-> C
 ```
+
+参考[阿里巴巴《Java 开发手册》应用分层章节](https://techforum-img.cn-hangzhou.oss-pub.aliyun-inc.com/1528269849853/Java_manual.pdf#page=34)划分请求处理、业务逻辑、数据访问与第三方接口封装职责。目录命名和合并方式采用本项目的 Python 约定。
 
 ### 3.2 目录和职责
 
-采用一个仓库、一个可安装的 Python 包和一份依赖锁文件。可执行脚本及测试统一放在 `scripts/`，可复用的库代码放在 `src/`。
+#### 3.2.1 工程目录
+
+以下为分层后的主要目录。示例省略 Python 包的 `__init__.py`。统一命令行入口为 [scripts/cli.py](../scripts/cli.py)，安装后的 `swing-trade` 命令直接调用 `scripts.cli:main`。
 
 ```text
 swing_trade/
-├── pyproject.toml                   项目依赖、构建和测试配置
-├── uv.lock                          锁定依赖版本
-├── .python-version                  固定联调通过的 Python 版本
-├── .env.example                     只列配置键和非敏感示例
 ├── src/
-│   ├── api/
-│   │   ├── main.py                  创建 FastAPI 应用，管理连接池
-│   │   ├── routers/                 stocks、tags、news、screenings、jobs
-│   │   └── schemas/                 请求、响应和错误结构
-│   ├── services/                    sync、publish、market、screening
-│   ├── domain/                      股票、行情、标签、策略输入输出
-│   ├── strategies/                  策略注册表、S001 等独立策略
-│   ├── adapters/                    外部数据源适配器
-│   ├── storage/                     PostgreSQL 仓储、Parquet 发布、DuckDB 查询
-│   └── core/                        配置、日志和时间处理
-├── scripts/
-│   ├── cli.py                       sync、publish、screen、daily 子命令
-│   ├── worker.py                    后续异步任务执行入口
+│   ├── api/                         FastAPI 应用
+│   │   ├── main.py                  创建应用、注册路由与异常处理
+│   │   ├── routers/                 股票、行情、选股结果等 HTTP 路由
+│   │   └── schemas/                 请求参数和响应结构
+│   ├── service/                     业务逻辑
+│   │   ├── stock_service.py         股票目录同步、上市板块分类与股票查询
+│   │   ├── calendar_service.py      交易日历比对、更新与保留规则
+│   │   ├── daily_bar_service.py     日线同步、前复权比较与缺口判断
+│   │   ├── publish_service.py       数据版本校验与发布流程
+│   │   ├── screening_service.py     组织策略执行和保存结果
+│   │   └── strategies/              策略实现与注册
+│   ├── domain/                      领域对象与业务约束
+│   │   ├── stock.py                 Stock 股票、StockCode 完整股票代码
+│   │   ├── trade_calendar.py        TradeCalendarDay 交易日历记录
+│   │   └── daily_bar.py             DailyBar 日 K 线及量价校验
+│   ├── repository/                  仓储与外部数据访问
+│   │   ├── boards.py                股票上市板块分类表达式
+│   │   ├── postgres/                连接、事务及股票、日历、日线的 SQL
+│   │   ├── hithink/                 同花顺客户端、分页、字段转换与错误处理
+│   │   └── local/                   DuckDB 查询、CSV、Parquet 和结果文件读写
+│   └── common/                      公共基础能力
+│       ├── config.py                环境变量、连接配置和数据目录
+│       ├── errors.py                共享异常类型
+│       ├── log.py                   日志格式与敏感信息脱敏
+│       └── clock.py                 时区和日期转换
+├── scripts/                         可执行脚本、建表与测试
+│   ├── cli.py                       统一命令行入口
+│   ├── sync_stocks.py               股票同步入口
+│   ├── sync_calendar.py             交易日历同步入口
+│   ├── sync_daily_bars.py           K 线同步入口
 │   ├── stock_schema.sql             初始业务表
-│   ├── migrations/                  后续增量迁移
-│   └── tests/                       单元、接口和存储集成测试
-├── data/                            raw、releases、results 分目录存储
-├── Dockerfile                       API 与批处理共用镜像
-└── compose.yaml                     PostgreSQL、API、批处理服务
+│   ├── migrations/                  增量迁移
+│   └── tests/                       服务、仓储和接口测试
+├── docs/                            技术方案与运行手册
+├── strategies/                      策略说明文档
+├── data/                            本地数据与分析结果
+├── .python-version                  Python 版本
+├── Dockerfile                       API 和批处理共用镜像
+├── compose.yaml                     本地及服务器容器编排
+├── pyproject.toml                   包、命令入口与依赖配置
+└── uv.lock                          依赖锁文件
 ```
 
-路由只做参数校验、鉴权、调用和响应转换。脚本只解析命令行参数、调用服务并返回退出码。业务服务管理事务、数据版本及运行流程。策略只接收已准备好的历史数据和参数，返回命中股票、原因及指标，不直接访问网络或数据库。
+#### 3.2.2 调用规则
+
+| 目录 | 负责 | 职责边界 |
+|---|---|---|
+| `api` | HTTP 参数校验、调用服务、转换响应和错误码 | 不直接写 SQL、调用同花顺或判断是否重拉日线 |
+| `service` | 业务校验、条件判断、执行顺序、事务范围和结果统计 | 通过仓储访问数据，不依赖 FastAPI 的请求对象或具体数据库驱动 |
+| `domain` | 定义领域对象、值对象及其自身约束，如股票代码格式、日线价格上下界 | 不调用其他业务层，不访问数据库、网络或文件，不依赖 FastAPI 请求模型 |
+| `repository` | 执行查询和写入、封装外部接口、转换字段和访问异常 | 提供取数与读写能力，不决定同步范围、重拉条件或保留期限 |
+| `common` | 配置、日志、时区等无业务含义的公共能力 | 不依赖其他业务目录，不存放股票分类、交易日判断或策略规则 |
+
+`scripts/` 负责解析参数、调用 `service`、展示结果并返回退出码。服务与仓储之间通过 `domain` 定义的对象传递业务数据，不向上层暴露数据库游标或供应商原始响应。HTTP 请求与响应模型留在 `api/schemas/`。
+
+以日线同步为例，`repository/hithink/` 将同花顺响应转换为 `domain/daily_bar.py` 中的 `DailyBar`。对象校验开盘价和收盘价是否在最低价与最高价之间。`service/daily_bar_service.py` 比较历史价格并决定同步范围，`repository/postgres/` 负责将选定的日线写入数据库。领域字段见[数据模块领域模型](数据模块技术方案.md#4-领域模型)。
+
+服务先通过仓储读取本地状态，按需请求外部数据，再按业务批次使用仓储提供的事务上下文。仓储写入方法共用该事务，避免单个方法提前提交。外部请求失败时不开始写入，事务中发生异常则回滚当前批次。仓储保留原始异常原因，入口统一记录脱敏后的错误。
+
+#### 3.2.3 三个同步功能的分工
+
+同步判断遵循[数据模块技术方案第 5 章](数据模块技术方案.md#5-逻辑实现)。下表描述目标职责，具体同步规则仍以该方案为准。
+
+| 功能 | service 作出的判断 | repository 提供的操作 |
+|---|---|---|
+| 股票同步 | 两端数量一致时结束，否则按完整代码决定新增、更新或跳过，并确定上市板块 | 查询本地股票数量，按偏移检查远端目录末尾，分页读取目录，按代码查询和写入股票 |
+| 交易日历同步 | 当天有记录时结束，否则生成近一年自然日，比较开休市状态，确定清理起点 | 查询当天记录，获取同花顺开市日，批量读写日历，按指定日期删除旧记录 |
+| K 线同步 | 跳过已有今日日线的股票，比较最近 3 日开高低收，一致时只新增今日 K 线，变化时重拉该股近一年 | 批量查今日及历史日线，读取交易状态，请求指定区间的前复权行情，写入日线修订并按条件清理 |
+
+#### 3.2.4 现有文件迁移对照
+
+| 现有位置 | 目标归属 |
+|---|---|
+| `src/api/main.py` | 应用初始化留在原文件，路由和参数结构拆入 `api` 子目录，业务判断与查询分别移入服务和仓储 |
+| `src/services.py`、`src/strategies.py` | 发布与选股流程拆入对应服务，策略规则放在 `service/strategies/`，数据库执行和文件读写交给仓储 |
+| `src/boards.py` | 股票服务控制补齐时机，`src/repository/boards.py` 为 PostgreSQL 和 DuckDB 提供相同的分类表达式 |
+| `src/postgres.py`、`src/storage.py` | 按数据源拆入 `repository/postgres/` 和 `repository/local/`，路径配置移入 `common/config.py` |
+| 三个 `scripts/sync_*.py` | 保留原命令入口，股票、日历、日线对象及其自身约束归入 `domain`，业务分支移入对应服务，供应商请求和 SQL 移入仓储 |
+| 命令行入口 | 命令解析统一放在 `scripts/cli.py`，三个同花顺同步脚本保留独立入口 |
 
 ### 3.3 技术选型
 
@@ -91,7 +146,7 @@ swing_trade/
 
 ## 4. 领域模型
 
-股票、标签、新闻和日线直接复用[数据模块领域模型](数据模块技术方案.md#4-领域模型)。以下为后续任务管理需要的新增对象，现有 10 张业务表尚未覆盖。
+股票、标签、新闻和日线直接复用[数据模块领域模型](数据模块技术方案.md#4-领域模型)。以下为后续任务管理需要的新增对象，现有 11 张业务表尚未覆盖。
 
 ```mermaid
 erDiagram
@@ -111,7 +166,7 @@ erDiagram
 ### 5.1 盘后任务
 
 1. `daily` 先按市场日历判断交易日，检查同日任务是否已在运行。日历未知时报告待核查。
-2. `sync` 拉取增量，补齐缺口，校验后写入 PostgreSQL。扩展条件的缺失仅影响依赖它们的策略。
+2. 先准备股票目录和交易日历，再由 K 线服务筛选待同步股票，按第 3.2.3 节的规则增量写入或重拉全年。
 3. `publish` 导出到临时目录，校验文件、行数和摘要，通过后发布版本清单。
 4. `screen` 接收本次发布的明确版本号。DuckDB 装载策略所需的预热区间，按可知时间过滤后调用策略函数。
 5. 保存结果及运行摘要。发布失败时停止后续步骤并保留旧版本，不把旧数据标成今日结果。选股失败可直接用同一版本重跑。
@@ -120,7 +175,9 @@ erDiagram
 
 | 应用服务 | 调用入口 | 返回内容 |
 |---|---|---|
-| `sync_market(scope, start, end)` | CLI、后续执行进程 | 覆盖范围、缺口、失败原因 |
+| `sync_stocks()` | 股票同步脚本 | 数量对比、跳过原因和变更数量 |
+| `sync_calendar()` | 交易日历同步脚本 | 同步区间、新增、更新和清理数量 |
+| `sync_daily_bars(scope)` | K 线同步脚本 | 跳过、增量和全年重拉的股票数及缺口 |
 | `publish_dataset(scope, as_of)` | CLI、后续执行进程 | 版本号与文件摘要 |
 | `read_stock_detail(stock_id, as_of, version_id)` | API、研究脚本 | 股票资料、标签、热点与覆盖情况 |
 | `run_screening(strategy, params, universe, as_of, version_id)` | CLI、后续执行进程 | 运行 ID、命中数、跳过原因 |
@@ -173,7 +230,7 @@ uv run --locked python scripts/cli.py daily --bars data/bars.csv --date 2026-12-
 uv run --locked python scripts/cli.py screen --strategy ACTIVITY5 --date 2026-12-15
 ```
 
-本地调试访问 `http://127.0.0.1:8000/docs`。计划任务设置项目根目录为起始目录，直接调用虚拟环境中的 Python 和 `scripts/cli.py daily --postgres`。省略日期时按北京时间当天处理，当前无行情时返回非零退出码，后续接入日历再跳过休市日。确保计划任务账户有对应数据目录和数据源授权。
+本地调试访问 `http://127.0.0.1:8000/docs`。计划任务设置项目根目录为起始目录，直接调用虚拟环境中的 Python 和 `scripts/cli.py daily --postgres`。省略日期时按北京时间当天处理，PostgreSQL 模式会跳过休市日，日历未知时返回非零退出码。确保计划任务账户有对应数据目录和数据源授权。
 
 ### 8.2 单台服务器部署
 
@@ -199,6 +256,8 @@ uv run --locked python scripts/cli.py screen --strategy ACTIVITY5 --date 2026-12
 | A3 | CLI 与 API 使用同一运行 ID | 命中股票和指标一致 |
 | A4 | 网页重复提交同一幂等请求 | 返回同一任务，结果不重复写入 |
 | A5 | 同一代码版本、参数和数据版本跨环境重跑 | 股票集合和指定精度下的指标一致，重启后结果仍可查 |
+| A6 | 检查源码目录和导入关系 | `src/` 仅设 `api`、`service`、`domain`、`repository`、`common` 五个目录，API 和脚本通过服务访问仓储，领域对象可独立测试 |
+| A7 | 用模拟仓储验证三类同步判断 | 无网络和数据库连接也能验证提前结束、增量和全年重拉分支 |
 
 ## 10. 待确认事项
 

@@ -10,6 +10,7 @@ dependencies = [
   "sqlalchemy>=2.0,<3",
   "psycopg[binary]>=3.2,<4",
   "tzdata",
+  "requests>=2.32,<3",
 ]
 
 [dependency-groups]
@@ -20,11 +21,12 @@ requires = ["uv_build>=0.12,<0.13"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = "src"
+module-name = ["src", "scripts"]
+wheel-exclude = ["scripts/tests/**"]
 module-root = ""
 
 [project.scripts]
-swing-trade = "src.cli:main"
+swing-trade = "scripts.cli:main"
 
 [tool.pytest.ini_options]
 testpaths = ["scripts/tests"]

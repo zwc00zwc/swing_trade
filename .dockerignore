@@ -1,6 +1,10 @@
 *
 !src/
 !src/**
+!scripts/
+!scripts/*.py
+!scripts/migrations/
+!scripts/migrations/*.sql
 !pyproject.toml
 !uv.lock
 !.python-version

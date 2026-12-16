@@ -1,5 +1,4 @@
 """Immutable local Parquet releases. A single writer switches CURRENT atomically."""
-import os
 import re
 from contextlib import contextmanager
 from pathlib import Path
@@ -8,11 +7,8 @@ from uuid import uuid4
 
 import duckdb
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def data_dir():
-    return Path(os.getenv("SWING_DATA_DIR", ROOT / "data")).resolve()
+from src.common.config import data_dir
+from src.repository.boards import BOARD_SQL
 
 
 def resolve_version(version=None):
@@ -31,7 +27,10 @@ def snapshot(version=None):
             path = data_dir() / "releases" / version / f"{table}.parquet"
             if not path.is_file():
                 raise FileNotFoundError("数据版本不存在，请先同步")
-            db.read_parquet(str(path)).create_view(table)
+            relation = db.read_parquet(str(path))
+            if table == "stocks" and "listing_board" not in relation.columns:
+                relation = relation.project(f"*, {BOARD_SQL} AS listing_board")
+            relation.create_view(table)
         yield db, version
 
 
