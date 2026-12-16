@@ -1,3 +1,11 @@
+def recorded_ids(conn, ids, day):
+    """Any revision on the target date counts as already synchronized."""
+    return {row[0] for row in conn.execute("""
+        SELECT DISTINCT stock_id FROM public.stock_daily_bar
+        WHERE trade_date = %s AND stock_id = ANY(%s)
+    """, (day, ids))}
+
+
 def read_previous(conn, params):
     return {(i, d): fields for i, d, *fields in conn.execute("""
         SELECT DISTINCT ON (stock_id, trade_date) stock_id, trade_date, revision,

@@ -68,15 +68,17 @@ def test_revision_and_conflict():
             bars.plan(rows, {key: (2, source, observed, *changed[key][3:])}, NOW)
 
 
-def database(n):
+def database(n, recorded=(), suspended=(), calendar=None):
     conn = MagicMock()
     def execute(sql, params=None):
         if "trade_calendar" in sql:
-            return Mock(fetchall=lambda: [(DAY, True)])
+            return Mock(fetchall=lambda: [(DAY, True)] if calendar is None else calendar)
         if "FROM public.stock\n" in sql:
             return [(i, f"{i:06}", "SZ", None, None) for i in range(1, n+1)]
         if "daily_status" in sql:
-            return Mock(fetchall=lambda: [(1, DAY, True)])
+            return Mock(fetchall=lambda: [(i, DAY, True) for i in suspended])
+        if "SELECT DISTINCT stock_id" in sql:
+            return [(i,) for i in recorded]
         if "DELETE FROM" in sql:
             return Mock(rowcount=1)
         assert "stock_daily_bar" in sql
@@ -88,7 +90,7 @@ def database(n):
 def test_batch_preview():
     conn = database(11)
     fetch = Mock(side_effect=lambda codes, *a, **kw: payload(codes))
-    result = bars.sync(conn, fetch, DAY, DAY, None, False)
+    result = bars.sync(conn, fetch, DAY, NOW, None, False)
     assert result["new"] == 11 and not result["gaps"]
     assert [len(c.args[0]) for c in fetch.call_args_list] == [10, 1]
     assert fetch.call_args.kwargs == dict(interval="1d", adjust="forward")
@@ -100,7 +102,7 @@ def test_batch_preview():
 def test_copy_matches_stock_by_code():
     conn = database(4)
     fetch = Mock(return_value=payload(["000001.SZ", "000003.SZ"]))
-    result = bars.sync(conn, fetch, DAY, DAY, ["000001.SZ", "000003.SZ"], True)
+    result = bars.sync(conn, fetch, DAY, NOW, ["000001.SZ", "000003.SZ"], True)
     assert result["new"] == 2 and result["deleted"] == 1
     assert conn.execute.call_args.args[1] == ([1, 3], DAY)
     copy = conn.cursor.return_value.__enter__.return_value.copy.return_value.__enter__.return_value
@@ -108,14 +110,14 @@ def test_copy_matches_stock_by_code():
         (3, "000003"), (1, "000001")]
 
 
-def test_missing_empty_and_suspended(capsys):
+def test_missing_empty_and_gap(capsys):
     conn = database(3)
     data = payload(["000001.SZ", "000003.SZ"])
     data["item"][1]["item"] = []
-    result = bars.sync(conn, Mock(return_value=data), DAY, DAY, None, False)
-    assert result["new"] == 1 and result["gaps"] == 1 and result["issues"] == 2
+    result = bars.sync(conn, Mock(return_value=data), DAY, NOW, None, False)
+    assert result["new"] == 1 and result["gaps"] == 2 and result["issues"] == 2
     out = capsys.readouterr().out
-    assert "gap 000002.SZ" in out and "gap 000001.SZ" not in out
+    assert "gap 000002.SZ" in out and "gap 000001.SZ" in out
     assert "empty 000001.SZ" in out and "missing group 000002.SZ" in out
 
 
@@ -125,11 +127,10 @@ def test_zero_trade_placeholder_skipped():
 
 
 def test_closed_market_skips_fetch():
-    conn = database(1)
-    calendar = Mock(fetchall=lambda: [(DAY, False)])
-    conn.execute.side_effect = [calendar, [(1, "000001", "SZ", None, None)]]
+    yesterday = DAY - timedelta(days=1)
+    conn = database(1, calendar=[(yesterday, True), (DAY, False)])
     fetch = Mock()
-    assert not bars.sync(conn, fetch, DAY, DAY, None, True)
+    assert not bars.sync(conn, fetch, yesterday, NOW, None, True)
     fetch.assert_not_called()
     conn.cursor.assert_not_called()
 
@@ -192,5 +193,70 @@ def test_legacy_unadjusted_source_requires_annual_reload():
 def test_missing_calendar_prevents_sync():
     fetch = Mock()
     with pytest.raises(bars.BarError, match="calendar"):
-        bars.sync(database(1), fetch, START, DAY, None, True)
+        bars.sync(database(1), fetch, START, NOW, None, True)
     fetch.assert_not_called()
+
+
+def test_all_recorded_skips_even_calendar_and_pruning():
+    conn = database(2, recorded=[1, 2])
+    fetch = Mock()
+    assert not bars.sync(conn, fetch, START, NOW, None, True)
+    assert conn.execute.call_count == 2
+    conn.transaction.assert_not_called()
+    fetch.assert_not_called()
+
+
+def test_only_missing_and_not_suspended_are_requested():
+    conn = database(3, recorded=[1], suspended=[2])
+    fetch = Mock(return_value=payload(["000003.SZ"]))
+    result = bars.sync(conn, fetch, DAY, NOW.replace(hour=15, minute=30), None, True)
+    assert result["new"] == 1
+    assert fetch.call_args.args[0] == ["000003.SZ"]
+    assert conn.execute.call_args.args[1] == ([3], DAY)
+
+
+def test_before_close_skips_instead_of_using_yesterday():
+    conn = database(1)
+    fetch = Mock()
+    assert not bars.sync(conn, fetch, START, NOW.replace(hour=15, minute=29), None, True)
+    fetch.assert_not_called()
+    conn.transaction.assert_not_called()
+
+
+@pytest.mark.parametrize("today_available", [True, False])
+def test_incremental_never_fills_historical_gap(today_available):
+    group = {STOCK.symbol: STOCK}
+    old = {k: v for k, v in history().items() if k[0] == 1 and k[1] != DAYS[2]}
+    dates = DAYS if today_available else DAYS[:-1]
+    fetch = Mock(return_value=series(group, dates))
+    rows, _, full = bars.collect(fetch, group, old, START, DAY, {})
+    assert full == 0
+    assert set(rows) == ({(1, DAY)} if today_available else set())
+    _, gaps = bars.reconcile(database(1), group, rows, START, DAY,
+                              dict.fromkeys(DAYS, True), NOW, False, old)
+    assert (1, DAYS[2]) in gaps
+    assert ((1, DAY) in gaps) != today_available
+
+
+def test_manual_refresh_rechecks_even_when_recorded():
+    conn = database(1, recorded=[1])
+    fetch = Mock(return_value=payload([STOCK.symbol]))
+    result = bars.sync(conn, fetch, DAY, NOW, None, False, refresh=True)
+    assert result["annual_stocks"] == 1
+    fetch.assert_called_once()
+
+
+def test_suspension_excluded_from_gaps():
+    group = {STOCK.symbol: STOCK}
+    conn = database(1, suspended=[1])
+    _, gaps = bars.reconcile(conn, group, {}, DAY, DAY, {DAY: True}, NOW, False, {})
+    assert not gaps
+
+
+def test_concurrent_today_insert_skips_before_probe(monkeypatch):
+    conn = database(1)
+    fetch = Mock()
+    monkeypatch.setattr(bars, "read_previous", lambda *_: {(1, DAY): ()})
+    assert not bars.sync(conn, fetch, DAY, NOW, None, True)
+    fetch.assert_not_called()
+    conn.transaction.assert_not_called()

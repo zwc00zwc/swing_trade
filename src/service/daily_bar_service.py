@@ -1,5 +1,6 @@
 from collections import Counter
 from datetime import datetime, time, timedelta
+from functools import cache
 from itertools import batched
 
 from src.common.clock import TZ
@@ -63,7 +64,9 @@ def collect(fetch, group, previous, start, end, calendar, refresh=False):
                 full[symbol] = stock
                 print("recheck", symbol)
         stable = {s.id for name, s in probe.items() if name not in full}
-        rows.update((k, v) for k, v in recent.items() if k[0] in stable and k not in previous)
+        # Historical rows are evidence for comparison only, even if missing locally.
+        rows.update((k, v) for k, v in recent.items()
+                    if k[0] in stable and k[1] == end and k not in previous)
         issues.extend(warnings)
     if full:
         annual, warnings = fetch_rows(fetch, full, start, end, calendar)
@@ -105,24 +108,48 @@ def reconcile(conn, stocks, rows, start, end, calendar, observed, apply, previou
                    gaps=len(gaps), deleted=removed), gaps
 
 
-def sync(conn, fetch, start, end, codes, apply, refresh=False):
+def sync(conn, fetch, start, now, codes, apply, refresh=False):
+    end = latest_day(now) if refresh else now.date()
+    stocks = list_stocks(conn, start if refresh else end, end, codes)
+    if not stocks or (codes and set(codes) != {s.symbol for s in stocks}):
+        raise BarError("check requested symbols and listing dates in stock")
+    total = Counter()
+    if not refresh:
+        recorded = daily_bar.recorded_ids(conn, [s.id for s in stocks], end)
+        stocks = [s for s in stocks if s.id not in recorded]
+        print("already recorded", len(recorded), "pending", len(stocks))
+        if not stocks:
+            return total
+        if now.time() < time(15, 30):
+            print("before 15:30 Asia/Shanghai, skipped")
+            return total
+
     calendar = read_window(conn, start, end)
     unknown = (end-start).days + 1 - len(calendar)
     if unknown:
         raise BarError("incomplete trade_calendar, sync calendar first")
-    stocks = list_stocks(conn, start, end, codes)
-    if not stocks or (codes and set(codes) != {s.symbol for s in stocks}):
-        raise BarError("check requested symbols and listing dates in stock")
-    print("hithink", start, end, "Asia/Shanghai", "apply" if apply else "preview",
-          "stocks", len(stocks), "unknown_calendar_days", unknown)
-    total = Counter()
-    if not unknown and not any(calendar.values()):
+    market_open = any(calendar.values()) if refresh else calendar[end]
+    if not market_open:
         print("market closed")
         return total
+    if not refresh:
+        params = ([s.id for s in stocks], end, end)
+        suspended = {i for i, _, state in daily_bar.statuses(conn, params) if state}
+        stocks = [s for s in stocks if s.id not in suspended]
+        print("suspended", len(suspended))
+    print("hithink", start, end, "Asia/Shanghai", "apply" if apply else "preview",
+          "stocks", len(stocks))
     for batch in batched(stocks, 10):
+        previous = read_previous(conn, ([s.id for s in batch], start, end))
+        # Another sync may have committed while earlier batches were running.
+        if not refresh:
+            batch = [s for s in batch if (s.id, end) not in previous]
+            if not batch:
+                continue
+            ids = {s.id for s in batch}
+            previous = {k: v for k, v in previous.items() if k[0] in ids}
         group = {s.symbol: s for s in batch}
         print("batch", *group, flush=True)
-        previous = read_previous(conn, ([s.id for s in batch], start, end))
         rows, issues, full = collect(fetch, group, previous, start, end, calendar, refresh)
         observed = datetime.now(TZ)
         counts, gaps = reconcile(conn, group, rows, start, end, calendar, observed, apply, previous)
@@ -141,13 +168,17 @@ def sync(conn, fetch, start, end, codes, apply, refresh=False):
 
 
 def run(root, codes, apply, refresh):
-    now = datetime.now(TZ)
-    start, end = year_start(now.date()), latest_day(now)
-    client = load_client(root)
+    @cache
+    def client():
+        return load_client(root)
+
+    def fetch(*args, **kwargs):
+        return client().prices_historical_batch(*args, **kwargs)
+
     connect = connection_factory()
     with connect() as conn:
-        return sync(conn, client.prices_historical_batch, start, end, codes, apply, refresh)
-
+        now = datetime.now(TZ)
+        return sync(conn, fetch, year_start(now.date()), now, codes, apply, refresh)
 
 
 def history(stock_id, start, end, version_id):
