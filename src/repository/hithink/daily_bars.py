@@ -28,15 +28,13 @@ def normalize(payload, stocks, start, end, calendar):
                     or day.weekday() >= 5 or calendar.get(day) is False):
                 raise BarError(f"duplicate or invalid date {symbol} {day}")
             dates.add(key)
-            volume = int(number(bar["volume"], 0))
-            amount = number(bar["turnover"], 4)
+            volume = number(bar["volume"])
+            amount = number(bar["turnover"])
             if volume == 0 and amount == 0:
                 issues.append(f"no trades {symbol} {day}")
                 continue
-            prices = tuple(number(bar[field], 6) for field in PRICES)
-            row = DailyBar(stock.code, stock.exchange, *prices, volume, amount)
-            row.validate()
-            rows[key] = row
+            prices = tuple(number(bar[field]) for field in PRICES)
+            rows[key] = DailyBar.from_forward(stock.code, stock.exchange, prices, volume, amount)
     issues.extend(f"missing group {s}" for s in stocks if s not in seen)
     return rows, issues
 

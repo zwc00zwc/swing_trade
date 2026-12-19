@@ -229,7 +229,6 @@ CREATE TABLE stock_daily_bar (
     stock_code varchar(32) NOT NULL,
     exchange_code varchar(16) NOT NULL,
     trade_date date NOT NULL,
-    revision integer NOT NULL DEFAULT 1,
     open_price numeric(20,6) NOT NULL,
     high_price numeric(20,6) NOT NULL,
     low_price numeric(20,6) NOT NULL,
@@ -240,28 +239,24 @@ CREATE TABLE stock_daily_bar (
     change_amount numeric(20,6) GENERATED ALWAYS AS (close_price - prev_close) STORED,
     change_pct numeric(24,6) GENERATED ALWAYS AS ((close_price - prev_close) * 100 / NULLIF(prev_close, 0)) STORED,
     amplitude_pct numeric(24,6) GENERATED ALWAYS AS ((high_price - low_price) * 100 / NULLIF(prev_close, 0)) STORED,
-    turnover_pct numeric(16,6),
     source_code varchar(64) NOT NULL,
     available_at timestamptz NOT NULL,
     gmt_create timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     gmt_modified timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT pk_stock_daily_bar_id PRIMARY KEY (id),
-    CONSTRAINT uk_stock_daily_bar_stock_id_trade_date_revision UNIQUE (stock_id, trade_date, revision),
-    CONSTRAINT ck_stock_daily_bar_revision CHECK (revision > 0),
+    CONSTRAINT uk_stock_daily_bar_stock_id_trade_date UNIQUE (stock_id, trade_date),
     CONSTRAINT ck_stock_daily_bar_price CHECK (low_price > 0 AND open_price BETWEEN low_price AND high_price AND close_price BETWEEN low_price AND high_price),
     CONSTRAINT ck_stock_daily_bar_prev_close CHECK (prev_close > 0),
-    CONSTRAINT ck_stock_daily_bar_volume_amount CHECK (volume >= 0 AND amount >= 0),
-    CONSTRAINT ck_stock_daily_bar_turnover CHECK (turnover_pct >= 0)
+    CONSTRAINT ck_stock_daily_bar_volume_amount CHECK (volume >= 0 AND amount >= 0)
 );
-CREATE INDEX idx_stock_daily_bar_date_stock ON stock_daily_bar (trade_date, stock_id, revision DESC);
+CREATE INDEX idx_stock_daily_bar_date_stock ON stock_daily_bar (trade_date, stock_id);
 
-COMMENT ON TABLE stock_daily_bar IS '股票前复权日 K 线，按股票与交易日取可见的最大修订号';
+COMMENT ON TABLE stock_daily_bar IS '股票前复权日 K 线，每只股票每个交易日只保留最新行情';
 COMMENT ON COLUMN stock_daily_bar.id IS '主键';
 COMMENT ON COLUMN stock_daily_bar.stock_id IS '股票 ID，关联 stock.id';
 COMMENT ON COLUMN stock_daily_bar.stock_code IS '股票代码，写入时从 stock.stock_code 复制，保留前导零';
 COMMENT ON COLUMN stock_daily_bar.exchange_code IS '交易所代码，写入时从 stock.exchange_code 复制';
 COMMENT ON COLUMN stock_daily_bar.trade_date IS '交易日';
-COMMENT ON COLUMN stock_daily_bar.revision IS '同一交易日修订号，从 1 递增';
 COMMENT ON COLUMN stock_daily_bar.open_price IS '开盘价，元';
 COMMENT ON COLUMN stock_daily_bar.high_price IS '最高价，元';
 COMMENT ON COLUMN stock_daily_bar.low_price IS '最低价，元';
@@ -272,9 +267,8 @@ COMMENT ON COLUMN stock_daily_bar.amount IS '成交额，元';
 COMMENT ON COLUMN stock_daily_bar.change_amount IS '涨跌额，元';
 COMMENT ON COLUMN stock_daily_bar.change_pct IS '涨跌幅，5 表示上涨 5%';
 COMMENT ON COLUMN stock_daily_bar.amplitude_pct IS '振幅，百分数';
-COMMENT ON COLUMN stock_daily_bar.turnover_pct IS '换手率，百分数';
 COMMENT ON COLUMN stock_daily_bar.source_code IS '数据来源标识';
-COMMENT ON COLUMN stock_daily_bar.available_at IS '本版日线可知时间';
+COMMENT ON COLUMN stock_daily_bar.available_at IS '当前日线观测时间';
 COMMENT ON COLUMN stock_daily_bar.gmt_create IS '创建时间';
 COMMENT ON COLUMN stock_daily_bar.gmt_modified IS '最后修改时间';
 

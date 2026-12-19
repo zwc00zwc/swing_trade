@@ -23,21 +23,34 @@ def latest_day(now):
     return now.date() if now.time() >= time(15, 30) else now.date() - timedelta(days=1)
 
 
-def plan(rows, previous, observed):
+def plan(rows, previous, observed, calendar, suspended=()):
+    """Build changes in market order, preferring recalculated closes over stored ones."""
     changes = []
-    for (stock_id, day), values in rows.items():
-        revision, prev_close, turnover = 1, None, None
-        old = previous.get((stock_id, day))
-        if old:
-            revision, source, available, prev_close, turnover, *stored = old
-            if source == SOURCE and tuple(stored) == values:
+    days = sorted(d for d, opened in calendar.items() if opened)
+    for stock_id in sorted({i for i, _ in rows}):
+        last_close = None
+        for day in days:
+            key = stock_id, day
+            old = previous.get(key)
+            values = rows.get(key)
+            if values is None:
+                if old and old[0] == SOURCE:
+                    last_close = old[8]  # previous row's close_price
+                elif key not in suspended:
+                    last_close = None
                 continue
-            if source not in (SOURCE, "hithink") or available >= observed or tuple(stored[:2]) != values[:2]:
-                raise BarError(f"conflict stock_id={stock_id} {day}")
-            if source != SOURCE or tuple(stored[2:6]) != values[2:6]:
-                prev_close = None  # An earlier adjustment basis cannot be reused.
-            revision += 1
-        changes.append((stock_id, day, revision, *values, prev_close, turnover, SOURCE, observed))
+            prev_close = last_close
+            last_close = values[5]
+            if old:
+                source, available, prior, *stored = old
+                # A rolling window may no longer contain the first bar's reference.
+                if day == days[0] and source == SOURCE and tuple(stored[2:6]) == values[2:6]:
+                    prev_close = prior
+                if source == SOURCE and tuple(stored) == values and prior == prev_close:
+                    continue
+                if source not in (SOURCE, "hithink") or available >= observed or tuple(stored[:2]) != values[:2]:
+                    raise BarError(f"conflict stock_id={stock_id} {day}")
+            changes.append((stock_id, day, *values, prev_close, SOURCE, observed))
     return changes
 
 
@@ -46,13 +59,13 @@ def collect(fetch, group, previous, start, end, calendar, refresh=False):
     history = {s.id: [] for s in group.values()}
     identity = {s.id: (s.code, s.exchange) for s in group.values()}
     for key, stored in previous.items():
-        if tuple(stored[5:7]) != identity[key[0]]:
+        if tuple(stored[3:5]) != identity[key[0]]:
             raise BarError(f"stock identity mismatch stock_id={key[0]} {key[1]}")
         history[key[0]].append(key)
     full, probe, overlap = {}, {}, {}
     for symbol, stock in group.items():
         keys = sorted(history[stock.id])
-        if refresh or len(keys) < OVERLAP or any(previous[k][1] != SOURCE for k in keys):
+        if refresh or len(keys) < OVERLAP or any(previous[k][0] != SOURCE for k in keys):
             full[symbol] = stock
         else:
             probe[symbol] = stock
@@ -63,7 +76,7 @@ def collect(fetch, group, previous, start, end, calendar, refresh=False):
         recent, warnings = fetch_rows(fetch, probe, first, end, calendar)
         for symbol, stock in probe.items():
             keys = overlap[stock.id]
-            if any(k not in recent or recent[k][2:6] != tuple(previous[k][7:11]) for k in keys):
+            if any(k not in recent or recent[k][2:6] != tuple(previous[k][5:9]) for k in keys):
                 full[symbol] = stock
                 print("recheck", symbol)
         stable = {s.id for name, s in probe.items() if name not in full}
@@ -93,21 +106,21 @@ def reconcile(conn, stocks, rows, start, end, calendar, observed, apply, previou
             daily_bar.lock(conn)
             if read_previous(conn, params) != previous:
                 raise BarError("concurrent change, retry batch")
-        changes = plan(rows, previous, observed)
         gaps = {(s.id, d) for s in stocks.values() for d, opened in calendar.items()
                 if opened and s.active(d)} - rows.keys() - previous.keys()
+        suspended = set()
         if gaps:
-            for i, d, suspended in daily_bar.statuses(conn, params):
-                if suspended:
-                    gaps.discard((i, d))
+            suspended = {(i, d) for i, d, state in daily_bar.statuses(conn, params) if state}
+            gaps.difference_update(suspended)
+        changes = plan(rows, previous, observed, calendar, suspended)
         if apply and changes:
-            daily_bar.insert(conn, changes)
+            daily_bar.upsert(conn, changes)
         if apply:
             verified = sorted({i for i, _ in rows.keys() | previous.keys()} - {i for i, _ in gaps})
             if verified:
                 removed = daily_bar.prune(conn, verified, start)
-    new = sum(row[2] == 1 for row in changes)
-    return Counter(new=new, revisions=len(changes)-new, unchanged=len(rows)-len(changes),
+    new = sum(row[:2] not in previous for row in changes)
+    return Counter(new=new, updated=len(changes)-new, unchanged=len(rows)-len(changes),
                    gaps=len(gaps), deleted=removed), gaps
 
 

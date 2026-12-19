@@ -24,9 +24,9 @@ def export(required_date=None):
         raise ValueError("请配置 SWING_DATABASE_URL")
     queries = {
         "stocks": "SELECT id AS stock_id, stock_code, stock_name, exchange_code, listing_board FROM stock",
-        "bars": """SELECT DISTINCT ON (stock_id, trade_date) stock_id, trade_date,
+        "bars": """SELECT stock_id, trade_date,
             open_price, high_price, low_price, close_price, prev_close, volume, amount
-            FROM stock_daily_bar ORDER BY stock_id, trade_date, revision DESC""",
+            FROM stock_daily_bar ORDER BY stock_id, trade_date""",
     }
     with TemporaryDirectory() as tmp, duckdb.connect() as db, psycopg.connect(
         dsn, connect_timeout=10

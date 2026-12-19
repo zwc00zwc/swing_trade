@@ -32,12 +32,27 @@ def test_day_cutoff():
 
 
 @pytest.mark.parametrize("fields", [
-    {"volume": 0.5}, {"turnover": None}, {"high_price": 10}, {"low_price": -1},
+    {"volume": 0.49}, {"turnover": None}, {"high_price": 10}, {"low_price": -1},
+    {"volume": -0.01}, {"turnover": "0.00001"}, {"high_price": "10.49999999"},
+    {"volume": "9223372036854775807.5"}, {"high_price": "99999999999999.9999995"},
     {"close_price": "NaN"}, {"volume": 0}, {"date_ms": milliseconds(DAY)-1},
 ])
 def test_invalid_bars(fields):
     with pytest.raises(ValueError):
         normalize(payload([STOCK.symbol], **fields))
+
+
+def test_forward_precision():
+    rows, issues = normalize(payload([STOCK.symbol], open_price=65.68714285714286,
+                                    high_price=67.95857142857145, low_price=65.33000000000001,
+                                    close_price=66.43714285714286, volume=12039448.399999999,
+                                    turnover="809747125.02005"))
+    assert not issues
+    assert rows[1, DAY][2:] == (Decimal("65.687143"), Decimal("67.958571"), Decimal("65.33"),
+                                Decimal("66.437143"), 12039448, Decimal("809747125.0201"))
+    rows, _ = normalize(payload([STOCK.symbol], volume="100.5", open_price="10.0000005"))
+    assert rows[1, DAY].volume == 101
+    assert rows[1, DAY].open_price == Decimal("10.000001")
 
 
 def test_contract_checks():
@@ -53,19 +68,19 @@ def test_contract_checks():
         normalize(data)
 
 
-def test_revision_and_conflict():
+def test_update_and_conflict():
     rows, issues = normalize(payload([STOCK.symbol]))
     assert not issues
     key = (1, DAY)
     assert rows[key] == ("000001", "SZ", 10, 11, 9, 10.5, 100, Decimal("1050.05"))
-    assert bars.plan(rows, {}, NOW) == [(1, DAY, 1, *rows[key], None, None, bars.SOURCE, NOW)]
-    old = (2, bars.SOURCE, NOW-timedelta(hours=1), 10, 5, *rows[key])
-    assert not bars.plan(rows, {key: old}, NOW)
+    assert bars.plan(rows, {}, NOW, {DAY: True}) == [(1, DAY, *rows[key], None, bars.SOURCE, NOW)]
+    old = (bars.SOURCE, NOW-timedelta(hours=1), 10, *rows[key])
+    assert not bars.plan(rows, {key: old}, NOW, {DAY: True})
     changed = {key: (*old[:-1], 1050)}
-    assert bars.plan(rows, changed, NOW) == [(1, DAY, 3, *rows[key], 10, 5, bars.SOURCE, NOW)]
+    assert bars.plan(rows, changed, NOW, {DAY: True}) == [(1, DAY, *rows[key], 10, bars.SOURCE, NOW)]
     for source, observed in [("other", NOW-timedelta(hours=1)), (bars.SOURCE, NOW)]:
         with pytest.raises(ValueError, match="conflict"):
-            bars.plan(rows, {key: (2, source, observed, *changed[key][3:])}, NOW)
+            bars.plan(rows, {key: (source, observed, *changed[key][2:])}, NOW, {DAY: True})
 
 
 def database(n, recorded=(), suspended=(), calendar=None):
@@ -99,15 +114,17 @@ def test_batch_preview():
     assert not any("LOCK" in c.args[0] for c in conn.execute.call_args_list)
 
 
-def test_copy_matches_stock_by_code():
+def test_upsert_matches_stock_by_code():
     conn = database(4)
     fetch = Mock(return_value=payload(["000001.SZ", "000003.SZ"]))
     result = bars.sync(conn, fetch, DAY, NOW, ["000001.SZ", "000003.SZ"], True)
     assert result["new"] == 2 and result["deleted"] == 1
     assert conn.execute.call_args.args[1] == ([1, 3], DAY)
-    copy = conn.cursor.return_value.__enter__.return_value.copy.return_value.__enter__.return_value
-    assert [(c.args[0][0], c.args[0][3]) for c in copy.write_row.call_args_list] == [
-        (3, "000003"), (1, "000001")]
+    sql, values = conn.cursor.return_value.__enter__.return_value.executemany.call_args.args
+    assert "ON CONFLICT (stock_id, trade_date) DO UPDATE" in sql
+    assert "turnover_pct" not in sql
+    assert sql.count("%s") == len(values[0]) == 13
+    assert [(r[0], r[2]) for r in values] == [(1, "000001"), (3, "000003")]
 
 
 def test_missing_empty_and_gap(capsys):
@@ -140,7 +157,7 @@ GROUP = {s.symbol: s for s in (STOCK, SECOND)}
 
 
 def history():
-    return {(s.id, d): (1, bars.SOURCE, NOW-timedelta(days=1), None, None,
+    return {(s.id, d): (bars.SOURCE, NOW-timedelta(days=1), None if d == DAYS[0] else 10.5,
                         s.code, s.exchange, 10, 11, 9, 10.5, 100, Decimal("1050.05"))
             for s in GROUP.values() for d in DAYS[:-1]}
 
@@ -163,13 +180,67 @@ def test_only_changed_stock_reloads_and_replay_is_safe():
     assert fetch.call_args.args[:2] == ([SECOND.symbol], milliseconds(START))
     assert {d for i, d in rows if i == 1} == {DAY}
     assert {d for i, d in rows if i == 2} == set(DAYS)
-    changes = bars.plan(rows, history(), NOW)
-    assert sum(r[2] == 2 for r in changes) == 4
+    changes = bars.plan(rows, history(), NOW, dict.fromkeys(DAYS, True))
+    assert sum(r[:2] in history() for r in changes) == 4
     previous = history()
     for (i, d), values in rows.items():
-        previous[i, d] = (2, bars.SOURCE, NOW, None, None, *values)
+        previous[i, d] = (bars.SOURCE, NOW, None, *values)
     again = Mock(return_value=series(GROUP, DAYS[-3:], True))
     assert bars.collect(again, GROUP, previous, START, DAY, {}) == ({}, [], 0)
+
+
+def test_rounding_noise_does_not_reload_or_update():
+    previous = history()
+    data = series(GROUP, DAYS[1:])
+    for group in data["item"]:
+        for bar in group["item"]:
+            bar.update(open_price=10.00000001, volume=100.4, turnover="1050.05001")
+    fetch = Mock(return_value=data)
+    rows, issues, full = bars.collect(fetch, GROUP, previous, START, DAY, {})
+    fetch.assert_called_once()
+    assert not issues and full == 0 and len(rows) == 2
+    annual, _ = normalize_rows(data, GROUP, START, DAY, {})
+    calendar = dict.fromkeys(DAYS, True)
+    assert bars.plan(annual, previous, NOW, calendar) == bars.plan(rows, previous, NOW, calendar)
+
+
+def test_full_reload_updates_next_reference_even_if_next_prices_unchanged():
+    previous = history()
+    days = DAYS[:-1]
+    calendar = dict.fromkeys(days, True)
+    data = series(GROUP, list(reversed(days)))
+    for group in data["item"]:
+        if group["thscode"] == STOCK.symbol:
+            group["item"][-1]["close_price"] = 11
+    rows, _ = normalize_rows(data, GROUP, START, DAY, calendar)
+    changes = bars.plan(rows, previous, NOW, calendar)
+    assert [(r[0], r[1], r[-3]) for r in changes] == [(1, days[0], None), (1, days[1], 11)]
+    for row in changes:
+        previous[row[:2]] = (bars.SOURCE, NOW, row[-3], *row[2:10])
+    assert not bars.plan(rows, previous, NOW, calendar)
+
+
+def test_incremental_reference_only_crosses_confirmed_suspension():
+    rows, _ = normalize(payload([STOCK.symbol]))
+    previous = history()
+    calendar = dict.fromkeys(DAYS, True)
+    assert bars.plan(rows, previous, NOW, calendar)[0][-3] == 10.5
+    missing = (1, DAYS[-2])
+    del previous[missing]
+    assert bars.plan(rows, previous, NOW, calendar)[0][-3] is None
+    assert bars.plan(rows, previous, NOW, calendar, {missing})[0][-3] == 10.5
+
+
+def test_annual_previous_close_and_stock_isolation():
+    calendar = dict.fromkeys(DAYS, True)
+    data = series(GROUP, DAYS)
+    for group in data["item"]:
+        if group["thscode"] == STOCK.symbol:
+            group["item"][0]["close_price"] = 11
+    rows, _ = normalize_rows(data, GROUP, START, DAY, calendar)
+    refs = {r[:2]: r[-3] for r in bars.plan(rows, {}, NOW, calendar)}
+    assert refs[1, DAYS[0]] is refs[2, DAYS[0]] is None
+    assert refs[1, DAYS[1]] == 11 and refs[2, DAYS[1]] == 10.5
 
 
 def test_missing_overlap_requires_complete_replacement():
@@ -181,12 +252,12 @@ def test_missing_overlap_requires_complete_replacement():
 def test_legacy_unadjusted_source_requires_annual_reload():
     old = history()
     key = (1, DAYS[0])
-    old[key] = (1, "hithink", NOW-timedelta(days=1), 11, None, *old[key][5:])
+    old[key] = ("hithink", NOW-timedelta(days=1), 11, *old[key][3:])
     fetch = Mock(side_effect=[series([SECOND.symbol], DAYS[1:]), series([STOCK.symbol], DAYS)])
     rows, _, full = bars.collect(fetch, GROUP, old, START, DAY, {})
     assert full == 1 and fetch.call_args.args[0] == [STOCK.symbol]
-    revised = next(r for r in bars.plan(rows, old, NOW) if r[:2] == key)
-    assert revised[2] == 2 and revised[-4] is None
+    revised = next(r for r in bars.plan(rows, old, NOW, dict.fromkeys(DAYS, True)) if r[:2] == key)
+    assert revised[-2] == bars.SOURCE and revised[-3] is None
 
 
 def test_missing_calendar_prevents_sync():
@@ -282,7 +353,7 @@ def test_concurrent_today_insert_skips_before_probe(monkeypatch):
 def test_mismatched_stock_identity_rejected_before_probe():
     old = history()
     key = (1, DAYS[0])
-    old[key] = (*old[key][:5], "000002", *old[key][6:])
+    old[key] = (*old[key][:3], "000002", *old[key][4:])
     fetch = Mock()
     with pytest.raises(bars.BarError, match="identity mismatch"):
         bars.collect(fetch, GROUP, old, START, DAY, {})

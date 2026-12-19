@@ -10,7 +10,7 @@
 |---|---|---|
 | `trade_calendar` | `calendar_trading_days` | 已接入，滚动保留最近一年 |
 | `stock` | `tickers_list` | 已接入。按交易所和代码匹配，保留前导零。简称、币种、上市日期可取。上市板块按代码派生，上市日期缺失保留空值，当前目录不能证明退市日期 |
-| `stock_daily_bar` | `prices_historical_batch`、`prices_snapshot` | [已接入前复权日线](../scripts/sync_daily_bars.py)，同步开高低收、成交股数和成交额。快照前收、换手率待核验。涨跌额、涨跌幅、振幅由 PostgreSQL 生成 |
+| `stock_daily_bar` | `prices_historical_batch`、`prices_snapshot` | [已接入前复权日线](../scripts/sync_daily_bars.py)，同步开高低收、成交股数和成交额。前收取上一有效交易日的同口径收盘价。涨跌额、涨跌幅、振幅由 PostgreSQL 生成 |
 | `stock_daily_status` | `special_data_limit_up_pool`、`special_data_limit_down_pool`、`special_data_limit_break_pool` | 仅能提供部分事件线索。未找到覆盖全市场逐日停牌、ST 和上下限价的完整接口。未入池不能推断状态为否 |
 | `tag` | `index_catalog_ths_index_list` | 行业用 industry，题材用 cn_concept。按类型和规范名称匹配。地域和特色指数暂不映射 |
 | `stock_tag` | `index_constituents_ths_stock_list` | 每个板块代码取一份当前名单，按成分股 thscode 关联 stock.id。完整核验后追加打标或撤标记录，第一次观测前归属未知 |
@@ -41,7 +41,7 @@
 2. **盘后核验**。`prices_snapshot(fetch_all_market=True)` 可分页取得最新快照。核实每只股票的交易日及收盘量价后再考虑使用 prev_price。Python 封装返回列表，未保留完整响应时间元数据，仅凭采集日期不能确认单股行情所属日。历史前收不明时留空。当前 ACTIVITY5 依赖 prev_close，需报告不可计算家数，避免把缺数据误读为无命中。
 3. **行业与题材**。两份目录加每个板块一次成分查询。建议在发布清单保留来源板块代码和本地标签 ID 的映射，避免板块改名产生重复。板块请求失败不批量撤标。
 4. **公告与新闻**。先按关注股票试跑。新闻流按 has_more 与 offset 翻页，公告按 next_ctime 原样翻页。来源内 ID 保留字符串。同一热点涉及多篇报道时先按股票去重，再关联当日行情。
-5. **补足状态与复权依据**。`corp_actions_adjustment_factors` 可提供复权相关资料，需独立保存及核对口径。涨停池提供池内 is_st、涨停原因和连板信息。跌停池、炸板池可补部分个股换手率。独立记录这些事件，不能直接代替每日交易状态。S001 的历史 ST、停牌、涨停次数及复权口径核验依赖这些数据。
+5. **补足状态与复权依据**。`corp_actions_adjustment_factors` 可提供复权相关资料，需独立保存及核对口径。涨停池提供池内 is_st、涨停原因和连板信息。独立记录这些事件，不能直接代替每日交易状态。S001 的历史 ST、停牌、涨停次数及复权口径核验依赖这些数据。
 
 ### 日线字段映射
 
