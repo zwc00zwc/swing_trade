@@ -89,6 +89,7 @@ swing_trade/
 │   └── tests/                       服务、仓储和接口测试
 ├── docs/                            技术方案与运行手册
 ├── strategies/                      策略说明文档
+├── report/                          个股分析报告与复盘
 ├── data/                            本地数据与分析结果
 ├── .python-version                  Python 版本
 ├── Dockerfile                       API 和批处理共用镜像
