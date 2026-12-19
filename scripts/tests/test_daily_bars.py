@@ -126,11 +126,10 @@ def test_zero_trade_placeholder_skipped():
     assert not rows and issues == ["no trades 000001.SZ 2026-12-16"]
 
 
-def test_closed_market_skips_fetch():
-    yesterday = DAY - timedelta(days=1)
-    conn = database(1, calendar=[(yesterday, True), (DAY, False)])
+def test_no_open_day_skips_fetch():
+    conn = database(1, calendar=[(DAY, False)])
     fetch = Mock()
-    assert not bars.sync(conn, fetch, yesterday, NOW, None, True)
+    assert not bars.sync(conn, fetch, DAY, NOW, None, True)
     fetch.assert_not_called()
     conn.cursor.assert_not_called()
 
@@ -197,11 +196,13 @@ def test_missing_calendar_prevents_sync():
     fetch.assert_not_called()
 
 
-def test_all_recorded_skips_even_calendar_and_pruning():
-    conn = database(2, recorded=[1, 2])
+def test_all_recorded_on_friday_skips_weekend_fetch_and_pruning():
+    friday = DAY + timedelta(days=2)
+    saturday = friday + timedelta(days=1)
+    conn = database(2, recorded=[1, 2], calendar=[(friday, True), (saturday, False)])
     fetch = Mock()
-    assert not bars.sync(conn, fetch, START, NOW, None, True)
-    assert conn.execute.call_count == 2
+    assert not bars.sync(conn, fetch, friday, NOW + timedelta(days=3), None, True)
+    assert conn.execute.call_args.args[1] == (friday, [1, 2])
     conn.transaction.assert_not_called()
     fetch.assert_not_called()
 
@@ -215,12 +216,28 @@ def test_only_missing_and_not_suspended_are_requested():
     assert conn.execute.call_args.args[1] == ([3], DAY)
 
 
-def test_before_close_skips_instead_of_using_yesterday():
-    conn = database(1)
-    fetch = Mock()
-    assert not bars.sync(conn, fetch, START, NOW.replace(hour=15, minute=29), None, True)
-    fetch.assert_not_called()
-    conn.transaction.assert_not_called()
+@pytest.mark.parametrize("offset,hour,minute,closed_days", [
+    (1, 15, 29, 0),  # Thursday before cutoff
+    (3, 16, 0, 1),   # Saturday
+    (5, 9, 0, 2),    # Monday before cutoff
+    (7, 16, 0, 5),   # extended holiday
+])
+def test_latest_open_day_drives_entire_batch(offset, hour, minute, closed_days):
+    now = NOW.replace(hour=hour, minute=minute) + timedelta(days=offset)
+    cutoff = now.date() - timedelta(days=int(hour < 15 or (hour == 15 and minute < 30)))
+    target = cutoff - timedelta(days=closed_days)
+    start = target - timedelta(days=1)
+    calendar = [(target, True), (start, True)] + [
+        (target + timedelta(days=i), False) for i in range(1, closed_days + 1)]
+    conn = database(3, recorded=[1], suspended=[2], calendar=calendar)
+    fetch = Mock(return_value=series(["000003.SZ"], [start, target]))
+    result = bars.sync(conn, fetch, start, now, None, True)
+    assert result["new"] == 2 and not result["gaps"]
+    assert fetch.call_args.args == (["000003.SZ"], milliseconds(start), milliseconds(target)+86399999)
+    params = [call.args[1] for call in conn.execute.call_args_list if len(call.args) > 1]
+    assert params[:5] == [(start, cutoff), (target, target), (target, [1, 2, 3]),
+                          ([2, 3], target, target), ([3], start, target)]
+    assert params[-1] == ([3], start)
 
 
 @pytest.mark.parametrize("today_available", [True, False])
@@ -272,9 +289,10 @@ def test_mismatched_stock_identity_rejected_before_probe():
     fetch.assert_not_called()
 
 
-def test_closed_today_skips_even_with_incomplete_history():
+def test_closed_today_does_not_hide_incomplete_calendar():
     fetch = Mock()
     conn = database(1, calendar=[(DAY, False)])
-    assert not bars.sync(conn, fetch, START, NOW, None, True)
+    with pytest.raises(bars.BarError, match="calendar"):
+        bars.sync(conn, fetch, START, NOW, None, True)
     fetch.assert_not_called()
     conn.transaction.assert_not_called()

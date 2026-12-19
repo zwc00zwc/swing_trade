@@ -112,7 +112,16 @@ def reconcile(conn, stocks, rows, start, end, calendar, observed, apply, previou
 
 
 def sync(conn, fetch, start, now, codes, apply, refresh=False):
-    end = latest_day(now) if refresh else now.date()
+    cutoff = latest_day(now)
+    calendar = read_window(conn, start, cutoff)
+    if len(calendar) != (cutoff - start).days + 1:
+        raise BarError("incomplete trade_calendar, sync calendar first")
+    last_open = max((day for day, opened in calendar.items() if opened), default=None)
+    if last_open is None:
+        print("no trading day", start, cutoff)
+        return Counter()
+    end = cutoff if refresh else last_open
+    print("target", end, "Asia/Shanghai")
     stocks = list_stocks(conn, start if refresh else end, end, codes)
     if not stocks or (codes and set(codes) != {s.symbol for s in stocks}):
         raise BarError("check requested symbols and listing dates in stock")
@@ -123,21 +132,6 @@ def sync(conn, fetch, start, now, codes, apply, refresh=False):
         print("already recorded", len(recorded), "pending", len(stocks))
         if not stocks:
             return total
-        if now.time() < time(15, 30):
-            print("before 15:30 Asia/Shanghai, skipped")
-            return total
-
-    calendar = read_window(conn, start, end)
-    if not refresh and calendar.get(end) is False:
-        print("market closed")
-        return total
-    unknown = (end-start).days + 1 - len(calendar)
-    if unknown:
-        raise BarError("incomplete trade_calendar, sync calendar first")
-    if refresh and not any(calendar.values()):
-        print("market closed")
-        return total
-    if not refresh:
         params = ([s.id for s in stocks], end, end)
         suspended = {i for i, _, state in daily_bar.statuses(conn, params) if state}
         stocks = [s for s in stocks if s.id not in suspended]
