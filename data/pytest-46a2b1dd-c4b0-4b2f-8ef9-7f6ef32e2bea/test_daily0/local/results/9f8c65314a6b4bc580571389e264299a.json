@@ -1,0 +1,1 @@
+{"run_id": "9f8c65314a6b4bc580571389e264299a", "version_id": "d15b1348fc054f0593baf6c15364df46", "strategy": "ACTIVITY5", "trade_date": "2026-01-06", "count": 1, "items": [{"stock_id": 2000001, "stock_code": "000001", "exchange_code": "SZ", "stock_name": "测试", "amount": "600.0000", "baseline": 300.0, "change_pct": 10.0}]}
